@@ -1,0 +1,244 @@
+import { useState, useEffect } from "react";
+import "./App.css";
+import { db, auth, provider, storage } from "./firebase";
+import {
+  collection, addDoc, onSnapshot, orderBy, query,
+  serverTimestamp, doc, setDoc, updateDoc
+} from "firebase/firestore";
+import { signInWithPopup, signOut, onAuthStateChanged } from "firebase/auth";
+import { ref, uploadBytes, getDownloadURL } from "firebase/storage";
+import AgoraRTC, {
+  AgoraRTCProvider, useRTCClient,
+  useLocalCameraTrack, useLocalMicrophoneTrack, useRemoteUsers
+} from "agora-rtc-react";
+
+const AGORA_APP_ID = "YOUR_AGORA_APP_ID";
+
+function App() {
+  const [user, setUser] = useState(null);
+  const [allUsers, setAllUsers] = useState([]);
+  const [messages, setMessages] = useState([]);
+  const [newMsg, setNewMsg] = useState("");
+  const [file, setFile] = useState(null);
+  const [callData, setCallData] = useState(null);
+  const [chatWith, setChatWith] = useState(null);
+  const [darkMode, setDarkMode] = useState(false);
+
+  const audio = new Audio("/notification.mp3");
+
+  // Auth
+  useEffect(() => {
+    onAuthStateChanged(auth, async (currentUser) => {
+      if (currentUser) {
+        setUser(currentUser);
+        await setDoc(doc(db, "users", currentUser.uid), {
+          name: currentUser.displayName,
+          uid: currentUser.uid,
+          online: true
+        }, { merge: true });
+      }
+    });
+  }, []);
+
+  // Users
+  useEffect(() => {
+    if (!user) return;
+    return onSnapshot(collection(db, "users"), (snap) => {
+      setAllUsers(snap.docs.map(d => d.data()).filter(u => u.uid !== user.uid));
+    });
+  }, [user]);
+
+  // Messages + sound
+  useEffect(() => {
+    if (!chatWith || !user) return;
+
+    const q = query(collection(db, "messages"), orderBy("createdAt"));
+    return onSnapshot(q, (snap) => {
+      const all = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+
+      const filtered = all.filter(m =>
+        (m.senderUid === user.uid && m.receiverUid === chatWith.uid) ||
+        (m.senderUid === chatWith.uid && m.receiverUid === user.uid)
+      );
+
+      if (filtered.length > messages.length) {
+        const last = filtered[filtered.length - 1];
+        if (last.senderUid !== user.uid) audio.play();
+      }
+
+      setMessages(filtered);
+    });
+  }, [chatWith, user]);
+
+  // Incoming call
+  useEffect(() => {
+    if (!user) return;
+    return onSnapshot(doc(db, "users", user.uid), (d) => {
+      if (d.data()?.incomingCall) setCallData(d.data().incomingCall);
+    });
+  }, [user]);
+
+  const login = () => signInWithPopup(auth, provider);
+  const logout = async () => {
+    await updateDoc(doc(db, "users", user.uid), { online: false });
+    signOut(auth);
+  };
+
+  const sendMessage = async (e, type = "text", url = null) => {
+    if (e) e.preventDefault();
+    if (!chatWith) return;
+
+    await addDoc(collection(db, "messages"), {
+      text: type === "text" ? newMsg : url,
+      type,
+      createdAt: serverTimestamp(),
+      senderUid: user.uid,
+      receiverUid: chatWith.uid,
+      name: user.displayName
+    });
+
+    setNewMsg("");
+  };
+
+  const sendFile = async () => {
+    if (!file) return;
+    const storageRef = ref(storage, `chat/${Date.now()}_${file.name}`);
+    await uploadBytes(storageRef, file);
+    const url = await getDownloadURL(storageRef);
+
+    sendMessage(null,
+      file.type.startsWith("image") ? "image" : "video",
+      url
+    );
+  };
+
+  const startCall = async (isVideo) => {
+    const channel = [user.uid, chatWith.uid].sort().join("_");
+
+    await updateDoc(doc(db, "users", chatWith.uid), {
+      incomingCall: {
+        from: user.displayName,
+        channel,
+        isVideo
+      }
+    });
+
+    setCallData({ channel, isVideo });
+  };
+
+  if (!user) return <button onClick={login}>Login to Baat Cheet</button>;
+  if (callData)
+    return <CallScreen callData={callData} setCallData={setCallData} user={user} />;
+
+  return (
+    <div className={`app ${darkMode ? "dark" : ""}`}>
+      
+      {/* Sidebar */}
+      <div className="sidebar">
+        <h2>💬 Baat Cheet</h2>
+        <button onClick={() => setDarkMode(!darkMode)}>
+          {darkMode ? "☀️" : "🌙"}
+        </button>
+        <button onClick={logout}>Logout</button>
+
+        {allUsers.map(u => (
+          <div key={u.uid} className="user" onClick={() => setChatWith(u)}>
+            {u.name} {u.online ? "🟢" : "⚫"}
+          </div>
+        ))}
+      </div>
+
+      {/* Chat */}
+      {chatWith && (
+        <div className="chat">
+          <div className="header">
+            💬 Baat Cheet — {chatWith.name}
+            <button onClick={() => startCall(true)}>📹</button>
+            <button onClick={() => startCall(false)}>📞</button>
+          </div>
+
+          <div className="messages">
+            {messages.map(m => (
+              <div
+                key={m.id}
+                className={`msg ${m.senderUid === user.uid ? "sent" : "received"}`}
+              >
+                {m.type === "image" ? (
+                  <img src={m.text} width="150" />
+                ) : m.type === "video" ? (
+                  <video src={m.text} width="150" controls />
+                ) : m.text}
+              </div>
+            ))}
+          </div>
+
+          <form className="input" onSubmit={sendMessage}>
+            <input
+              value={newMsg}
+              onChange={e => setNewMsg(e.target.value)}
+              placeholder="Type message..."
+            />
+            <button>Send</button>
+          </form>
+
+          <input type="file" onChange={e => setFile(e.target.files[0])} />
+          <button onClick={sendFile}>Send File</button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+// CALL PART
+function CallScreen({ callData, setCallData, user }) {
+  const client = useRTCClient(
+    AgoraRTC.createClient({ codec: "vp8", mode: "rtc" })
+  );
+
+  return (
+    <AgoraRTCProvider client={client}>
+      <CallUI callData={callData} setCallData={setCallData} user={user} />
+    </AgoraRTCProvider>
+  );
+}
+
+function CallUI({ callData, setCallData, user }) {
+  const client = useRTCClient();
+  const { localMicrophoneTrack } = useLocalMicrophoneTrack();
+  const { localCameraTrack } = useLocalCameraTrack(callData.isVideo);
+  const remoteUsers = useRemoteUsers();
+
+  useEffect(() => {
+    client.join(AGORA_APP_ID, callData.channel, null, user.uid);
+    updateDoc(doc(db, "users", user.uid), { incomingCall: null });
+    return () => client.leave();
+  }, []);
+
+  useEffect(() => {
+    const tracks = [];
+    if (localMicrophoneTrack) tracks.push(localMicrophoneTrack);
+    if (callData.isVideo && localCameraTrack) tracks.push(localCameraTrack);
+    if (tracks.length) client.publish(tracks);
+  }, [localCameraTrack, localMicrophoneTrack]);
+
+  return (
+    <div>
+      <h2>📞 Baat Cheet Call</h2>
+
+      <div ref={el => el && localCameraTrack?.play(el)} />
+
+      {remoteUsers.map(u => (
+        <div key={u.uid} ref={el => el && u.videoTrack?.play(el)} />
+      ))}
+
+      <button onClick={() => {
+        client.leave();
+        setCallData(null);
+      }}>
+        End Call
+      </button>
+    </div>
+  );
+}
+
+export default App;
